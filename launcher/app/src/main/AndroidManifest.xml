@@ -23,6 +23,12 @@
     <!-- YaOS (Yandex TV OS): HDMI, AV and the tuner all play in com.yandex.tv.live, whose activities require
          this permission (protection level normal, so it is granted at install). Ignored on other TVs. -->
     <uses-permission android:name="yandex.tv.permission.ACCESS_TV_SOURCE" />
+    <!-- BootReceiver, this TV's own fix: this Vidda firmware starts the stock home from uid 0 at every
+         boot, so the receiver opens this launcher once the boot has settled. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- This TV's standby cleaner force-stops background apps; HomeKeyService goes foreground to be
+         left alone (stock_home_redirect). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <!-- Android 11+ package visibility: lets the launcher list the TV apps it shows as tiles, and the
          apps that declare a module card (docs/specs/card.md). -->
@@ -96,10 +102,12 @@
             android:clearTaskOnLaunch="true"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|uiMode"
             android:screenOrientation="landscape">
-            <!-- CVTE firmware (ro.CVT_EN_COMMON_HOME_INTENT=1) sends the Home key and boot as MAIN + HOME +
+            <!-- priority 100: this VIDAA firmware gives the AOSP CryptKeeper lock screen priority 10
+                 for HOME, so a stock-priority launcher loses the boot-time Home resolution to it.
+                 CVTE firmware (ro.CVT_EN_COMMON_HOME_INTENT=1) sends the Home key and boot as MAIN + HOME +
                  COMMON_HOME, which only matches a filter that lists both (#1201). In this one filter, not a second
                  one: a plain HOME intent still matches it, and a second filter could list this activity twice. -->
-            <intent-filter>
+            <intent-filter android:priority="100">
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.COMMON_HOME" />
@@ -114,6 +122,22 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- This TV's stock home hides apps that also answer HOME (MainActivity) from its app list,
+             so this plain alias is what shows there after a standby wake force-stopped everything:
+             opening it starts Home, which also puts the accessibility helper back (ServiceRepair). -->
+        <activity-alias
+            android:name=".OpenAlias"
+            android:label="@string/app_name"
+            android:icon="@mipmap/ic_launcher"
+            android:targetActivity=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <activity
             android:name=".LauncherSettingsActivity"
@@ -276,5 +300,17 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/input_key_service" />
         </service>
+
+        <!-- This TV's own fix: the firmware starts the stock home itself at boot and its accessibility
+             never delivers events to a third-party service, so this opens this launcher after the boot
+             settles instead. See BootReceiver. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

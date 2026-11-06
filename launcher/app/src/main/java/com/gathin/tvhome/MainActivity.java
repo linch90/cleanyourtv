@@ -333,8 +333,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     /**
      * Between onResume and onPause: Home is in front. The idle clock only runs then; a key's ACTION_UP can still
      * reach Home after onPause, when that key opened another app, and must not start the clock over the app.
+     * Static volatile: HomeKeyService's boot takeover reads it without an instance, to tell a launch that
+     * survived the stock home's relaunches from one it covered again.
      */
-    private boolean resumed;
+    static volatile boolean resumed;
     /** Some Home between onResume and onPause, for HomeKeyService's second look after a stock_home_redirect. */
     static volatile boolean inFront;
     /** Rebuild the tiles on the way back to Home only when apps changed meanwhile (TileRefresh). */
@@ -469,6 +471,18 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Opened through the OpenAlias (the stock home's app list): a plain start like that leaves
+        // this TV's Home key going back to the stock launcher, so re-enter through a HOME intent.
+        if (getIntent().getComponent() != null
+                && getIntent().getComponent().getClassName().endsWith(".OpenAlias")) {
+            startActivity(new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .setPackage(getPackageName())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+            finish();
+            return;
+        }
         setContentView(R.layout.activity_main);
         density = getResources().getDisplayMetrics().density;
         // config.xml, overlaid by config.json from a pushed theme (see Config and tools/theme.sh).

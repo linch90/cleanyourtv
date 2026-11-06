@@ -2,15 +2,26 @@ package com.gathin.tvhome;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.ServiceConnection;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -18,11 +29,21 @@ import android.os.UserManager;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.provider.Settings;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.view.ViewConfiguration;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
@@ -70,6 +91,33 @@ public class HomeKeyService extends AccessibilityService {
 
     /** Waits for the user to unlock when Android binds this service at boot; null once the config is read. */
     private BroadcastReceiver unlockReceiver;
+    /** stock_home_redirect: the screen coming back on (standby wake sends no BOOT_COMPLETED on some
+     *  firmware, this Vidda build included) is treated as a power-on, and the launcher comes up.
+     *  Distinct from screenOnReceiver, which only re-arms power_on_home's post-wake window. */
+    private BroadcastReceiver wakeReceiver;
+    /** The last SCREEN_ON we acted on, to ignore flickers (elapsedRealtime). */
+    private long lastWakeUp;
+    /** One fight at a time: a wake fight while a boot fight still runs joins it instead. */
+    private boolean fighting;
+    /** The volume panel this helper draws over whatever app is on top (the stock home drew one,
+     *  and is disabled): a system overlay window, shown for two seconds after the volume moves. */
+    private BroadcastReceiver volumeChanged;
+    /** The real (middleware) volume TvAudio last wrote; the Android stream is only the trigger. */
+    private int realVolume = 10;
+    /** The stream value the last VOLUME_CHANGED carried, for the press direction. */
+    private int lastStream = -1;
+    private WindowManager windows;
+    private LinearLayout volumePanel;
+    private ProgressBar volumeBar;
+    private TextView volumeValue;
+    private final Runnable hideVolumePanel = () -> {
+        if (windows != null && volumePanel != null && volumePanel.getWindowToken() != null) {
+            try {
+                windows.removeView(volumePanel);
+            } catch (RuntimeException alreadyGone) {
+            }
+        }
+    };
     /** The stock launcher's HOME activities (stock_home_redirect), disabled ones included. */
     private final Set<String> stockHome = new HashSet<>();
     /** Categories a vendor home may declare instead of CATEGORY_HOME; Coocaa OS uses the last two (#1351). */
@@ -109,6 +157,7 @@ public class HomeKeyService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         running = this;
+        note("service connected, unlocked=" + getSystemService(UserManager.class).isUserUnlocked());
         settingsScancodes = getResources().getIntArray(R.array.settings_key_scancodes);
         // The service is directBootAware: Android 11 skips a service that is not while the user is still
         // locked at boot, writes accessibility_enabled=0 and, on TCL G03 firmware, never binds it after the
@@ -118,9 +167,11 @@ public class HomeKeyService extends AccessibilityService {
             loadConfig();
             return;
         }
+        note("waiting for the user unlock");
         unlockReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                note("user unlocked");
                 stopWaitingForUnlock();
                 loadConfig();
             }
@@ -155,7 +206,14 @@ public class HomeKeyService extends AccessibilityService {
         RemoteKeys.frontPackage = "";
         RemoteKeys.release(this);
         stopWaitingForUnlock();
-        if (screenOnReceiver != null) unregisterReceiver(screenOnReceiver);
+        if (screenOnReceiver != null) {
+            unregisterReceiver(screenOnReceiver);
+            screenOnReceiver = null;
+        }
+        if (wakeReceiver != null) {
+            unregisterReceiver(wakeReceiver);
+            wakeReceiver = null;
+        }
         if (standbyExit != null) {
             try {
                 unregisterReceiver(standbyExit);
@@ -163,6 +221,12 @@ public class HomeKeyService extends AccessibilityService {
             }
             standbyExit = null;
         }
+        if (volumeChanged != null) {
+            unregisterReceiver(volumeChanged);
+            volumeChanged = null;
+        }
+        handler.removeCallbacks(hideVolumePanel);
+        hideVolumePanel.run();
         if (gamepads != null) gamepads.stop();
         if (consumeVolumeKeys) VolumeKeys.stop();
         super.onDestroy();
@@ -198,6 +262,7 @@ public class HomeKeyService extends AccessibilityService {
     }
 
     private void loadConfig() {
+        note("loadConfig");
         // Keycodes and the panel choice can also come from a theme; theme.sh restarts this service.
         Config config = Config.load(this);
         // restore_key_services: note that this helper runs, so Home can put it back after a force stop. Here, not
@@ -262,6 +327,44 @@ public class HomeKeyService extends AccessibilityService {
             setServiceInfo(info);
         }
         if (!stockHome.isEmpty() || !powerOnLiveTv.isEmpty()) probeAtBoot();
+        if (!stockHome.isEmpty() && wakeReceiver == null) {
+            wakeReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    // A flicker inside the minute is not the TV being switched on.
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastWakeUp < 60_000L) return;
+                    lastWakeUp = now;
+                    // The firmware re-launches the stock home at every wake too (this set's power
+                    // button is a standby, not a reboot), so the wake fights like a boot does.
+                    if (fighting) {
+                        note("screen on during a fight: continuing it");
+                        return;
+                    }
+                    note("screen on: taking the screen back");
+                    fightForHome(now + 180_000L);
+                }
+            };
+            registerReceiver(wakeReceiver, new IntentFilter(Intent.ACTION_SCREEN_ON));
+        }
+        if (!stockHome.isEmpty() && volumeChanged == null) {
+            volumeChanged = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+                            != AudioManager.STREAM_MUSIC) return;
+                    int stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1);
+                    // TvAudio's writes into the TV middleware are rejected in the set's current
+                    // state (documented 2026-11-06); the panel shows the stream until they take.
+                    lastStream = stream;
+                    showVolumePanel();
+                }
+            };
+            registerReceiver(volumeChanged, new IntentFilter("android.media.VOLUME_CHANGED_ACTION"));
+        }
+        if (!stockHome.isEmpty()) bindConfigurationService();
+        if (!stockHome.isEmpty()) bringUpAfterBoot();
+        if (!stockHome.isEmpty()) stayForeground();
         armStandbyExit();
         holdAppKeys = RemoteKeys.parseHoldAppKeys(config.appKeys);
         holdAppScancodes = RemoteKeys.parseHoldAppScancodes(config.appKeys);
@@ -277,6 +380,228 @@ public class HomeKeyService extends AccessibilityService {
     private boolean isSettingsScancode(KeyEvent event) {
         for (int code : settingsScancodes) if (event.getScanCode() == code) return true;
         return false;
+    }
+
+    /**
+     * stock_home_redirect: this firmware's BOOT_COMPLETED is not delivered to this app on a cold
+     * power cycle (only after an adb reboot), and SCREEN_ON races the service binding, so this
+     * binding itself — the one event that has happened at every boot so far — brings the launcher
+     * up over the stock home. The clock tells a boot-side bind from a mid-session rebind:
+     * BOOT_COUNT reads -1 at a cold boot's earliest bind (the setting is not ready yet), so it is
+     * no use here; a bind within five minutes of power-on can only be the boot's own.
+     *
+     * A cold boot's enforcement lasts longer than a warm one's relaunch storm (measured: past
+     * three minutes), so each launch is verified half a minute later: if MainActivity is still
+     * the resumed activity the stock home has given up and the fight ends; if it was covered
+     * again, the next round starts. foughtUntil caps the fight for slow boots, and the win is
+     * never second-guessed: a launcher the user then left for an app is not pulled back.
+     */
+    private void bringUpAfterBoot() {
+        if (SystemClock.elapsedRealtime() > 300_000L) {
+            note("bind past the boot window, no takeover");
+            return;
+        }
+        note("boot-side bind, takeover");
+        fightForHome(SystemClock.elapsedRealtime() + 600_000L);
+    }
+
+    /** How long after a launch the stock home gets to cover it before the launch counts as a win. */
+    private static final long WIN_CHECK_MS = 30_000L;
+    /** While the relaunch storm is at its worst (the first minutes of a fight), rounds come this
+     *  fast instead, so the launcher is covered for seconds at a time rather than half a minute. */
+    private static final long FAST_CHECK_MS = 10_000L;
+    /** How long into a fight the fast rounds run. */
+    private static final long FAST_PHASE_MS = 180_000L;
+
+    /**
+     * stock_home_redirect: this firmware's standby cleaner force-stops background apps, which also
+     * takes this service off the enabled list, so nothing of this app survives a standby to fight
+     * for the screen at the wake. A foreground service is what standby cleaners generally leave
+     * alone: the helper holds the screen-wake receiver and the fight alive across a standby.
+     */
+    private void stayForeground() {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm.getNotificationChannel("helper") == null) {
+                nm.createNotificationChannel(new NotificationChannel("helper",
+                        getString(R.string.home_key_name), NotificationManager.IMPORTANCE_MIN));
+            }
+            startForeground(2, new Notification.Builder(this, "helper")
+                    .setContentTitle(getString(R.string.home_key_name))
+                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .build());
+        } catch (RuntimeException cannotGoForeground) {
+            note("foreground: " + cannotGoForeground);
+        }
+    }
+
+    /** This set's audible volume lives in the vendor bridge's exported ConfigurationService;
+     *  a kept-open binding lets the volume keys (whose Android-side mirror still moves) drive
+     *  the real volume through TvAudio instead. */
+    private void bindConfigurationService() {
+        Intent configuration = new Intent()
+                .setClassName("com.jamdeo.tv.service", "com.jamdeo.tv.service.ConfigurationService");
+        try {
+            bindService(configuration, new ServiceConnection() {
+                @Override
+                public void onServiceConnected(ComponentName name, IBinder service) {
+                    TvAudio.connected(service);
+                    int volume = TvAudio.getVolume();
+                    note("ConfigurationService bound, getVolume=" + volume);
+                    if (volume >= 0) realVolume = volume;
+                }
+
+                @Override
+                public void onServiceDisconnected(ComponentName name) {
+                    TvAudio.connected(null);
+                }
+            }, BIND_AUTO_CREATE);
+        } catch (RuntimeException bindFailed) {
+            note("ConfigurationService bind failed: " + bindFailed);
+        }
+    }
+
+    /**
+     * The takeover's rounds, where logcat has already rotated by the time anyone looks: also
+     * appended to a file next to this app's data, takeover.log. Null (or an unwritable file)
+     * before the user unlock just leaves logcat.
+     */
+    private void note(String what) {
+        Log.i("HomeKeySvc", what);
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            try (FileWriter w = new FileWriter(new File(dir, "takeover.log"), true)) {
+                w.write(SystemClock.elapsedRealtime() / 1000L + "s " + what + "\n");
+            }
+        } catch (IOException unwritable) {
+        }
+    }
+
+    /** Shows the volume panel, whatever app is on top: this set's firmware routes the physical
+     *  volume keys straight to the audio service, so the panel follows the volume broadcast. */
+    private void showVolumePanel() {
+        AudioManager audio = getSystemService(AudioManager.class);
+        if (audio == null) return;
+        if (!Settings.canDrawOverlays(this)) {
+            note("volume panel: no overlay permission");
+            return;
+        }
+        if (windows == null) windows = getSystemService(WindowManager.class);
+        if (windows == null) return;
+        int volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        if (volumePanel == null) addVolumePanel(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        int shown = TvAudio.available() ? realVolume : volume;
+        volumeBar.setProgress(shown);
+        volumeValue.setText(String.valueOf(shown));
+        if (volumePanel.getWindowToken() == null) {
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            lp.y = getResources().getDisplayMetrics().heightPixels / 20;
+            try {
+                windows.addView(volumePanel, lp);
+            } catch (RuntimeException cannotAdd) {
+                note("volume panel: " + cannotAdd);
+                volumePanel = null;
+                return;
+            }
+        }
+        handler.removeCallbacks(hideVolumePanel);
+        handler.postDelayed(hideVolumePanel, 2000);
+    }
+
+    /** "音量 [========  ] 25" on a rounded, mostly transparent dark panel. */
+    private void addVolumePanel(int maxVolume) {
+        int dp = (int) getResources().getDisplayMetrics().density;
+        volumePanel = new LinearLayout(this);
+        volumePanel.setOrientation(LinearLayout.HORIZONTAL);
+        volumePanel.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable panelBack = new GradientDrawable();
+        panelBack.setColor(0xB3101826);
+        panelBack.setCornerRadius(12 * dp);
+        volumePanel.setBackground(panelBack);
+        volumePanel.setPadding(22 * dp, 8 * dp, 22 * dp, 8 * dp);
+
+        TextView label = new TextView(this);
+        label.setText("音量");
+        label.setTextColor(0xB3FFFFFF);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        volumePanel.addView(label);
+
+        volumeBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        volumeBar.setMax(maxVolume);
+        GradientDrawable track = new GradientDrawable();
+        track.setColor(0x40FFFFFF);
+        track.setCornerRadius(4 * dp);
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(0xFFFFFFFF);
+        fill.setCornerRadius(4 * dp);
+        ClipDrawable level = new ClipDrawable(fill, Gravity.LEFT, ClipDrawable.HORIZONTAL);
+        LayerDrawable progress = new LayerDrawable(new Drawable[]{track, level});
+        progress.setId(0, android.R.id.background);
+        progress.setId(1, android.R.id.progress);
+        volumeBar.setProgressDrawable(progress);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                getResources().getDisplayMetrics().widthPixels / 4, 8 * dp);
+        barLp.leftMargin = 16 * dp;
+        barLp.rightMargin = 16 * dp;
+        barLp.gravity = Gravity.CENTER_VERTICAL;
+        volumePanel.addView(volumeBar, barLp);
+
+        volumeValue = new TextView(this);
+        volumeValue.setTextColor(0xFFFFFFFF);
+        volumeValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        volumeValue.setMinEms(2);
+        volumeValue.setGravity(Gravity.CENTER);
+        volumePanel.addView(volumeValue);
+    }
+
+    private void fightForHome(long foughtUntil) {
+        fightRound(foughtUntil, SystemClock.elapsedRealtime(), 0);
+    }
+
+    /**
+     * One round: launch, check later, re-fight while covered. Rounds come every FAST_CHECK_MS for
+     * the first FAST_PHASE_MS of the fight (the stock home's relaunches are still thick there, and
+     * a short hold proves little), then every WIN_CHECK_MS; a win in the fast phase needs two
+     * consecutive holds so a re-cover between the checks cannot end the fight early.
+     */
+    private void fightRound(long foughtUntil, long fightStart, int holds) {
+        fighting = true;
+        try {
+            // The HOME category makes the remote's Home key resolve back here afterwards (a plain
+            // explicit start leaves the stock launcher's task the one Home goes to on this set).
+            startActivity(new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .setPackage(getPackageName())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+            note("takeover: launched MainActivity");
+        } catch (RuntimeException startFailed) {
+            note("takeover: launch failed: " + startFailed);
+        }
+        boolean fast = SystemClock.elapsedRealtime() - fightStart < FAST_PHASE_MS;
+        handler.postDelayed(() -> {
+            if (MainActivity.resumed) {
+                int held = holds + 1;
+                if (!fast || held >= 2) {
+                    fighting = false;
+                    note("takeover: held the screen, done");
+                } else {
+                    fightRound(foughtUntil, fightStart, held);
+                }
+            } else if (SystemClock.elapsedRealtime() < foughtUntil) {
+                note("takeover: covered again, next round");
+                fightRound(foughtUntil, fightStart, 0);
+            } else {
+                fighting = false;
+                note("takeover: gave up at the cap");
+            }
+        }, fast ? FAST_CHECK_MS : WIN_CHECK_MS);
     }
 
     private boolean isSettingsKey(KeyEvent event) {
