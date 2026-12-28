@@ -106,6 +106,11 @@ public class HomeKeyService extends AccessibilityService {
     private int realVolume = 10;
     /** The stream value the last VOLUME_CHANGED carried, for the press direction. */
     private int lastStream = -1;
+    /** The stream values behind the panel gate and the jump detector (both -1 = no event yet). */
+    private int panelStream = -1;
+    private int shownStream = -1;
+    /** til_volume_bridge is on: re-apply the stream index to the middleware on every volume change. */
+    private boolean tilBridge;
     private WindowManager windows;
     private LinearLayout volumePanel;
     private ProgressBar volumeBar;
@@ -347,22 +352,60 @@ public class HomeKeyService extends AccessibilityService {
             };
             registerReceiver(wakeReceiver, new IntentFilter(Intent.ACTION_SCREEN_ON));
         }
-        if (!stockHome.isEmpty() && volumeChanged == null) {
+        // volume_panel (bool, default on when absent): the overlay mirror of the stream volume.
+        // Off while the TVMW write path is wedged (2026-11-11/12): the bar moved but the sound did not.
+        int bridgeId = getResources().getIdentifier("til_volume_bridge", "bool", getPackageName());
+        tilBridge = bridgeId != 0 && getResources().getBoolean(bridgeId);
+        int panelId = getResources().getIdentifier("volume_panel", "bool", getPackageName());
+        boolean showVolumePanel = panelId == 0 || getResources().getBoolean(panelId);
+        // The receiver carries the til bridge too, so it registers for either switch.
+        if ((showVolumePanel || tilBridge) && !stockHome.isEmpty() && volumeChanged == null) {
             volumeChanged = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
                     if (intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
                             != AudioManager.STREAM_MUSIC) return;
                     int stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1);
-                    // TvAudio's writes into the TV middleware are rejected in the set's current
-                    // state (documented 2026-11-06); the panel shows the stream until they take.
+                    // The key→middleware write path is wedged on this set (2026-11-11/12): the
+                    // stream index moves on every press, TVMW's TIL volume does not. til_volume_
+                    // bridge re-applies the stream value to the middleware through TvAudio's live
+                    // native option; on healthy firmware the keypress already wrote it, so this
+                    // is a no-op.
                     lastStream = stream;
-                    showVolumePanel();
+                    if (tilBridge && stream >= 0) {
+                        int til = TvAudio.tilVolume();
+                        if (til >= 0 && til != stream && TvAudio.setTilVolume(stream)) {
+                            note("til bridge: middleware " + til + " -> " + stream);
+                        } else if (til >= 0 && til != stream) {
+                            note("til bridge FAILED: middleware " + til + " stream " + stream);
+                        }
+                    }
+                    // The vendor broadcasts VOLUME_CHANGED with an unchanged value too (periodic
+                    // polls); re-showing the panel on those kept it on screen for ever.
+                    if (stream >= 0 && stream != panelStream) {
+                        if (shownStream >= 0 && Math.abs(stream - shownStream) > 2) {
+                            note("vol jump: " + shownStream + " -> " + stream);
+                        }
+                        panelStream = stream;
+                        showVolumePanel();
+                    }
+                    shownStream = stream;
                 }
             };
             registerReceiver(volumeChanged, new IntentFilter("android.media.VOLUME_CHANGED_ACTION"));
         }
         if (!stockHome.isEmpty()) bindConfigurationService();
+        // til_volume_bridge boot resync: the middleware comes up at the bridge's startup_volume
+        // while the stream index holds what the remote last set; drag the middleware to the stream
+        // value so the next press cannot jump.
+        if (tilBridge && !stockHome.isEmpty()) {
+            AudioManager audio = getSystemService(AudioManager.class);
+            int stream = audio != null ? audio.getStreamVolume(AudioManager.STREAM_MUSIC) : -1;
+            int til = TvAudio.tilVolume();
+            if (stream >= 0 && til >= 0 && til != stream && TvAudio.setTilVolume(stream)) {
+                note("til bridge boot: middleware " + til + " -> " + stream);
+            }
+        }
         if (!stockHome.isEmpty()) bringUpAfterBoot();
         if (!stockHome.isEmpty()) stayForeground();
         armStandbyExit();
@@ -491,7 +534,10 @@ public class HomeKeyService extends AccessibilityService {
         if (windows == null) return;
         int volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
         if (volumePanel == null) addVolumePanel(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
-        int shown = TvAudio.available() ? realVolume : volume;
+        // The middleware's TIL value is the volume the set actually plays at; the stream index is
+        // only the mirror the keys move (they diverged while the write path was wedged).
+        int til = tilBridge ? TvAudio.tilVolume() : -1;
+        int shown = til >= 0 ? til : (TvAudio.available() ? realVolume : volume);
         volumeBar.setProgress(shown);
         volumeValue.setText(String.valueOf(shown));
         if (volumePanel.getWindowToken() == null) {
@@ -565,14 +611,8 @@ public class HomeKeyService extends AccessibilityService {
         fightRound(foughtUntil, SystemClock.elapsedRealtime(), 0);
     }
 
-    /**
-     * One round: launch, check later, re-fight while covered. Rounds come every FAST_CHECK_MS for
-     * the first FAST_PHASE_MS of the fight (the stock home's relaunches are still thick there, and
-     * a short hold proves little), then every WIN_CHECK_MS; a win in the fast phase needs two
-     * consecutive holds so a re-cover between the checks cannot end the fight early.
-     */
-    private void fightRound(long foughtUntil, long fightStart, int holds) {
-        fighting = true;
+    /** The fight's one launch: true when it went out. */
+    private boolean startHomeIntent() {
         try {
             // The HOME category makes the remote's Home key resolve back here afterwards (a plain
             // explicit start leaves the stock launcher's task the one Home goes to on this set).
@@ -581,9 +621,41 @@ public class HomeKeyService extends AccessibilityService {
                     .setPackage(getPackageName())
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
             note("takeover: launched MainActivity");
+            return true;
         } catch (RuntimeException startFailed) {
             note("takeover: launch failed: " + startFailed);
+            return false;
         }
+    }
+
+    /** Whether the stock home could legally be covering the screen. Disabled (this TV's endgame,
+     *  vod since 2026-11-05), nothing but an app the user opened can be in front of the launcher,
+     *  and fighting that only throws the user out of it (VidHub, kicked back to Home every ten
+     *  seconds through a wake fight, 2026-11-16). The fight then stands down after its first
+     *  launch. Refused starts (the clamp state) keep fighting regardless of this. */
+    private boolean stockHomeEnabled() {
+        if (stockHomePackage.isEmpty()) return false;
+        try {
+            int state = getPackageManager().getApplicationEnabledSetting(stockHomePackage);
+            return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    && state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
+        } catch (IllegalArgumentException gone) {
+            return false;
+        }
+    }
+
+    /**
+     * One round: launch, check later, re-fight while covered. Rounds come every FAST_CHECK_MS for
+     * the first FAST_PHASE_MS of the fight (the stock home's relaunches are still thick there, and
+     * a short hold proves little), then every WIN_CHECK_MS; a win in the fast phase needs two
+     * consecutive holds so a re-cover between the checks cannot end the fight early. A round whose
+     * start was refused keeps trying to the cap — repeated starts are what lifted the clamp once
+     * (2026-11-12). A round whose start succeeded stops fighting as soon as the stock home is out
+     * of the picture: whatever covers the launcher then belongs to the user.
+     */
+    private void fightRound(long foughtUntil, long fightStart, int holds) {
+        fighting = true;
+        final boolean launched = startHomeIntent();
         boolean fast = SystemClock.elapsedRealtime() - fightStart < FAST_PHASE_MS;
         handler.postDelayed(() -> {
             if (MainActivity.resumed) {
@@ -594,6 +666,17 @@ public class HomeKeyService extends AccessibilityService {
                 } else {
                     fightRound(foughtUntil, fightStart, held);
                 }
+            } else if (!launched) {
+                if (SystemClock.elapsedRealtime() < foughtUntil) {
+                    note("takeover: start refused, next round");
+                    fightRound(foughtUntil, fightStart, 0);
+                } else {
+                    fighting = false;
+                    note("takeover: gave up at the cap");
+                }
+            } else if (!stockHomeEnabled()) {
+                fighting = false;
+                note("takeover: covered by a user app, stock home disabled, standing down");
             } else if (SystemClock.elapsedRealtime() < foughtUntil) {
                 note("takeover: covered again, next round");
                 fightRound(foughtUntil, fightStart, 0);

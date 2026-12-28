@@ -48,6 +48,7 @@ public class BootReceiver extends BroadcastReceiver {
     }
 
     private void bringUp(Context context, Handler handler, long deadline) {
+        boolean started = false;
         try {
             // The HOME category makes the remote's Home key resolve back here afterwards (a plain
             // explicit start leaves the stock launcher's task the one Home goes to on this set).
@@ -55,11 +56,15 @@ public class BootReceiver extends BroadcastReceiver {
                     .addCategory(Intent.CATEGORY_HOME)
                     .setPackage(context.getPackageName())
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+            started = true;
             Log.i(TAG, "started MainActivity");
         } catch (RuntimeException startFailed) {
             Log.i(TAG, "start failed: " + startFailed);
         }
-        if (SystemClock.elapsedRealtime() + RETRY_DELAY_MS < deadline) {
+        // One success ends the boot: with the stock home disabled, whatever comes next is an app
+        // the user opened, and a retry would throw them out of it. A refused start (the clamp
+        // state) keeps the retries going to the window.
+        if (!started && SystemClock.elapsedRealtime() + RETRY_DELAY_MS < deadline) {
             handler.postDelayed(() -> bringUp(context, handler, deadline), RETRY_DELAY_MS);
         }
     }

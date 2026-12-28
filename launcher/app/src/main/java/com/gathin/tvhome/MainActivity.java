@@ -1020,9 +1020,63 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                     .build(), vpnCallback);
         }
         // Not after recreate(): the launch intent survives it and would open the settings again.
+        if (savedInstanceState == null) {
+            maybeProbeReset(getIntent());
+            maybeProbeAudio(getIntent());
+            maybeProbeNativeVolume(getIntent());
+            maybeProbeConfigSet(getIntent());
+        }
         if (savedInstanceState == null && !openLauncherSettingsIfAsked(getIntent()) && !openLibraryIfAsked(getIntent())) {
             openInputsIfAsked(getIntent());
         }
+    }
+
+    /** Local-only debug hook (this TV's wedged volume, 2026-11-15): `am start ... --ez probe_reset true
+     *  --ei probe_reset_type 0` runs TvAudio's bounded vendor-config reset probe (type defaults to
+     *  3, the user reset; 0 is the factory-confirmed reset) and logs to takeover.log. */
+    private void maybeProbeReset(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("probe_reset", false)) return;
+        int resetType = intent.getIntExtra("probe_reset_type", 3);
+        intent.removeExtra("probe_reset");
+        intent.removeExtra("probe_reset_type");
+        new Thread(() -> TvAudio.probeReset(this, resetType)).start();
+    }
+
+    /** Local-only debug hook: `am start ... --ez probe_audio true --ei probe_audio_value 10` binds
+     *  the vendor's exported AudioService and runs the bounded read/set-startup-volume probe
+     *  (value defaults to 10, the level the wedge froze at), logged to takeover.log. */
+    private void maybeProbeAudio(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("probe_audio", false)) return;
+        int startupVolume = intent.getIntExtra("probe_audio_value", 10);
+        intent.removeExtra("probe_audio");
+        intent.removeExtra("probe_audio_value");
+        TvAudio.probeAudio(this, startupVolume);
+    }
+
+    /** Local-only debug hook: `am start ... --ez probe_nativevol true --ei probe_nativevol_value 10`
+     *  writes the boot-time TIL volume option the bridge itself uses, logged to takeover.log. */
+    private void maybeProbeNativeVolume(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("probe_nativevol", false)) return;
+        int value = intent.getIntExtra("probe_nativevol_value", 10);
+        intent.removeExtra("probe_nativevol");
+        intent.removeExtra("probe_nativevol_value");
+        new Thread(() -> TvAudio.probeNativeVolume(this, value)).start();
+    }
+
+    /** Local-only debug hook (2026-11-21, dead Bluetooth pairing): `am start ... --ez probe_cfgset
+     *  true --ei probe_cfg_key 16777239 --ez probe_cfg_value false` reads, writes and re-reads a
+     *  TVMW config-option boolean at src 0 through the TvNative JNI. 0x01000017 is the
+     *  first-time-experience flag whose stuck TRUE made the settings app's pairing receiver
+     *  silently drop every pairing request; false is the state the vendor's own setup wizard
+     *  leaves after a normal setup. Logged to takeover.log. */
+    private void maybeProbeConfigSet(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("probe_cfgset", false)) return;
+        int key = intent.getIntExtra("probe_cfg_key", 0x01000017);
+        boolean value = intent.getBooleanExtra("probe_cfg_value", false);
+        intent.removeExtra("probe_cfgset");
+        intent.removeExtra("probe_cfg_key");
+        intent.removeExtra("probe_cfg_value");
+        new Thread(() -> TvAudio.probeConfigSet(this, key, value)).start();
     }
 
     /**
@@ -1105,6 +1159,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        maybeProbeReset(intent);
+        maybeProbeAudio(intent);
+        maybeProbeNativeVolume(intent);
+        maybeProbeConfigSet(intent);
         if (openLauncherSettingsIfAsked(intent)) return;
         if (openLibraryIfAsked(intent)) return;
         if (openInputsIfAsked(intent)) return;
