@@ -1,0 +1,14 @@
+# ---- BATCH 2: voice assistant / AI stack (core kept, see header) ----
+com.keylab.speech.view.vidaa           # voice UI shell (mic key goes dead - intended)
+com.hisense.vidaaassistant             # VIDAA assistant
+com.aispeech.dui.dds.tvassistant       # AISpeech DUI assistant
+com.hisense.voicecontrol
+com.hisense.msvoicetome                # voice-to-me
+com.hisense.tv.aivirtualassistant      # virtual AI assistant
+com.hispeech.ai.area                   # AI area
+com.intelligent.speech                 # speech media
+com.speech.enchatroom                  # English chat room
+com.hisense.ai.service                 # AI image search
+com.hisense.tv.infer                   # AI scene inference (caffe/tf receivers)
+com.hisense.smartimages                # AI image feed (installed by speech.view)
+

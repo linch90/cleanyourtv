@@ -1,0 +1,6 @@
+# ---- BATCH 3: screensaver, OTA, misc (user request) ----
+com.jamdeo.screensaver                 # screensaver album
+com.jamdeo.updateservice               # OTA firmware update service
+com.hisense.childlock                  # parental lock
+com.android.camera2                    # AOSP camera (no camera on the set)
+com.hisense.hitv.hicloud.account       # JuHaoKan cloud account

@@ -1,0 +1,13 @@
+# ---- BATCH 1: ads, telemetry, reporting, retail modes, weather/calendar cards ----
+com.hisense.service.ad                 # Hisense ad service
+com.hisense.platformreport             # telemetry reporting
+com.hisense.logupload                  # log uploader
+com.hisense.tv.catlog                  # system log collector (priv-app)
+com.hisense.hitv.das                   # JuHaoKan data statistics
+com.hisense.service.message            # vendor push channel
+com.hisense.demonstrate                # retail demo mode
+com.hisense.hotelmenu                  # hotel mode menu
+com.hisense.electronictutorial         # e-manual
+com.hisense.tv.weather                 # weather card
+com.jamdeo.calendar                    # vendor calendar
+
